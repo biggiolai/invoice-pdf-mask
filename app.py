@@ -6,16 +6,16 @@ import re
 
 # 設定網頁標題與外觀
 st.set_page_config(
-    page_title="出口報單金額遮蔽工具(條碼自動命名版)",
+    page_title="出口報單金額遮蔽工具(報單號碼命名版)",
     page_icon="📄",
     layout="centered"
 )
 
 # 網頁主標題與介紹
-st.title("📄 出口報單 - 金額與單價自動遮蔽工具 (條碼自動命名版)")
+st.title("📄 出口報單 - 金額與單價自動遮蔽工具 (報單號碼命名版)")
 st.markdown("""
 這個工具可以協助你**同時批次處理多個檔案**，一秒塗白出口報單中的「離岸價格」、「單價與金額」以及相關總額欄位。
-此外，系統會**自動偵測並提取報單第一頁的「海關通關號碼(4)」(即條碼內容) 作為新檔案的名稱**，100% 完美保留原始表格排版。
+此外，系統會**自動偵測報單第一頁的「報單號碼(3)」，並智慧轉換為「條碼文字內容」作為新檔案的名稱**，100% 完美保留原始表格排版。
 """)
 
 # 側邊欄微調設定（讓使用者不需要改程式碼就能微調遮蓋位置）
@@ -44,75 +44,61 @@ fob_top = st.sidebar.slider("第一頁右下總離岸價格上邊界", 0.35, 0.5
 fob_bottom = st.sidebar.slider("第一頁右下總離岸價格下邊界", 0.45, 0.65, 0.52, 0.01)
 
 
-def extract_customs_clearance_no(page):
+def extract_declaration_barcode_no(page):
     """
-    從報單第一頁提取「海關通關號碼(4)」作為條碼內容。
-    如果找不到，則退而求其次尋找「報單號碼(3)」。
+    從報單第一頁提取「報單號碼(3)」，並將其轉化為條碼文字格式。
+    不使用「海關通關號碼(4)」欄位，純靠報單號碼轉換。
+    
+    轉換規則：
+    - 若含有「//」，則轉為一個空格，其餘單斜線直接移除。例如：DA//15/164/X1203 -> DA 15164X1203
+    - 若僅含有單斜線「/」，則所有斜線均轉為空格。例如：AT/BC/15/112/F2521 -> AT BC 15 112 F2521
     """
     text = page.get_text("text")
-    lines = [line.strip() for line in text.split("\n") if line.strip()]
     
-    # 優先搜尋「通關號碼」
-    idx = -1
-    for i, line in enumerate(lines):
-        if "通關號碼" in line:
-            idx = i
-            break
-            
-    if idx != -1:
-        candidate_parts = []
-        # 往後檢查最多 6 行內容以防跨行
-        for j in range(idx + 1, min(idx + 7, len(lines))):
-            line = lines[j]
-            
-            # 如果碰到中文或其他欄位標題，代表通關號碼區間已結束
-            if any(ch >= '\u4e00' and ch <= '\u9fff' for ch in line):
-                break
-                
-            # 跳過純 4 碼數字（通常是收單關別，例如 1410、4202）
-            if re.match(r"^\d{4}$", line):
-                continue
-                
-            # 長度太短的雜訊忽略
-            if len(line) < 2:
-                continue
-                
-            # 僅保留合法的英文、數字及空格字元
-            if re.match(r"^[A-Z0-9\s/\\_-]+$", line):
-                candidate_parts.append(line)
-                
-        if candidate_parts:
-            combined = " ".join(candidate_parts)
-            combined = re.sub(r"\s+", " ", combined).strip()
-            if combined:
-                return combined
-
-    # 備用方案：如果上面沒抓到，改抓「報單號碼(3)」
-    match = re.search(r"報單號碼(?:[\(（]3[\)）])?\s*([A-Za-z0-9\s/\\_-]+)", text)
+    # 嘗試使用正則表達式定位「報單號碼(3)」或「報單號碼」後面的英數與斜線
+    match = re.search(r"報單號碼(?:[\(（]3[\)）])?\s*([A-Za-z0-9/\\_-]+)", text)
+    raw_no = ""
     if match:
-        result = match.group(1).strip()
-        if result:
-            return result
-            
-    for line in text.split("\n"):
-        if "報單號碼" in line:
-            clean_val = line.replace("報單號碼(3)", "").replace("報單號碼", "").replace("(3)", "").strip()
-            if clean_val:
-                return clean_val
-                
-    return ""
+        raw_no = match.group(1).strip()
+        
+    # 備用方案：逐行掃描尋找
+    if not raw_no:
+        for line in text.split("\n"):
+            if "報單號碼" in line:
+                clean_line = line.replace("報單號碼(3)", "").replace("報單號碼", "").replace("(3)", "").strip()
+                # 抓取該行中第一個合法的代碼組合
+                fallback_match = re.search(r"([A-Za-z0-9/\\_-]+)", clean_line)
+                if fallback_match:
+                    raw_no = fallback_match.group(1).strip()
+                    break
+
+    if not raw_no:
+        return ""
+
+    # 開始將報單號碼格式轉換為條碼格式
+    if "//" in raw_no:
+        # 雙斜線情境：雙斜線轉為一個空格，其餘單斜線直接刪除
+        parts = raw_no.split("//")
+        part1 = parts[0].strip()
+        part2 = parts[1].replace("/", "").replace("\\", "").strip()
+        barcode_no = f"{part1} {part2}"
+    else:
+        # 單斜線情境：所有斜線均替換為空格
+        barcode_no = raw_no.replace("/", " ").replace("\\", " ")
+        # 壓縮多個連續空格為單一空格
+        barcode_no = re.sub(r"\s+", " ", barcode_no).strip()
+        
+    return barcode_no
 
 
 def sanitize_filename(name):
     """
-    將提取到的條碼號碼格式化為電腦支援的安全檔案名稱
+    將提取到的條碼號碼格式化為電腦支援的安全檔案名稱（保留空白以便對齊）
     """
     if not name:
         return ""
-    # 將所有斜線（如 // 或 /）以及反斜線替換為減號 -
-    safe_name = re.sub(r"[/\\]+", "-", name)
     # 允許保留英文、數字、減號、底線與空格 (\s)
-    safe_name = re.sub(r"[^A-Za-z0-9\s_\-]", "", safe_name)
+    safe_name = re.sub(r"[^A-Za-z0-9\s_\-]", "", name)
     # 移除重複的空格與減號
     safe_name = re.sub(r"\s+", " ", safe_name)
     safe_name = re.sub(r"-+", "-", safe_name).strip()
@@ -121,15 +107,15 @@ def sanitize_filename(name):
 
 def process_pdf(pdf_bytes):
     """
-    處理 PDF 檔案，提取通關號碼（條碼）並將指定座標區域塗白
+    處理 PDF 檔案，提取報單號碼條碼化並將指定座標區域塗白
     """
     # 從記憶體讀取 PDF 位元組
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     
     dec_no = ""
-    # 1. 嘗試在第一頁提取海關通關號碼
+    # 1. 嘗試在第一頁提取報單號碼並轉換為條碼格式
     if len(doc) > 0:
-        raw_dec_no = extract_customs_clearance_no(doc[0])
+        raw_dec_no = extract_declaration_barcode_no(doc[0])
         dec_no = sanitize_filename(raw_dec_no)
 
     # 2. 逐頁進行塗白處理
@@ -205,17 +191,17 @@ if uploaded_files:
             try:
                 # 讀取上傳的檔案
                 file_bytes = uploaded_file.read()
-                # 呼叫去金額與條碼號碼提取函式
+                # 呼叫去金額與條碼號碼提取功能
                 processed_pdf, dec_no = process_pdf(file_bytes)
                 
-                # 決定匯出檔名：優先採用通關號碼(條碼)，若無，則採用原檔名
+                # 決定匯出檔名：優先採用轉換後的報單條碼號碼，若無，則採用原檔名
                 if dec_no:
                     out_filename = f"{dec_no}_已去金額與單價.pdf"
-                    display_status = f"✅ 成功辨識通關號碼(條碼)：`{dec_no}`"
+                    display_status = f"✅ 成功辨識報單號碼(3)條碼格式：`{dec_no}`"
                 else:
                     base_name = uploaded_file.name[:-4] if uploaded_file.name.lower().endswith('.pdf') else uploaded_file.name
                     out_filename = f"{base_name}_已去金額與單價.pdf"
-                    display_status = "⚠️ 未偵測到通關號碼，已採用原檔名命名"
+                    display_status = "⚠️ 未偵測到報單號碼，已採用原檔名命名"
 
                 processed_results.append({
                     "original_name": uploaded_file.name,
@@ -270,4 +256,4 @@ if uploaded_files:
         st.balloons() # 播放成功慶祝動畫
 else:
     # 未上傳時的提示畫面
-    st.info("💡 提示：你可以同時將多份報單（如 SO 1410 澳洲、SO 4202 厄瓜多爾 等）拉進來。系統會自動抓取各自的「海關通關號碼」分開命名！")
+    st.info("💡 提示：你可以同時將多份報單拉進來。系統會自動抓取各自的「報單號碼(3)」並轉換成條碼文字格式分開命名！")
