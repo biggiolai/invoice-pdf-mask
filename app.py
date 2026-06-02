@@ -48,6 +48,7 @@ def extract_declaration_barcode_no(page):
     """
     從報單第一頁提取「報單號碼(3)」，並將其轉化為條碼文字格式。
     不使用「海關通關號碼(4)」欄位，純靠報單號碼轉換。
+    使用超強健的「無空白特徵匹配法」，徹底解決因 PDF 換行、排版或間距造成的辨識失敗問題。
     
     轉換規則：
     - 若含有「//」，則轉為一個空格，其餘單斜線直接移除。例如：DA//15/164/X1203 -> DA 15164X1203
@@ -55,18 +56,39 @@ def extract_declaration_barcode_no(page):
     """
     text = page.get_text("text")
     
-    # 嘗試使用正則表達式定位「報單號碼(3)」或「報單號碼」後面的英數與斜線
-    match = re.search(r"報單號碼(?:[\(（]3[\)）])?\s*([A-Za-z0-9/\\_-]+)", text)
-    raw_no = ""
-    if match:
-        raw_no = match.group(1).strip()
+    # 1. 將所有空白字元（空格、換行、定位鍵等）完全移除，合併成單一字串
+    stripped_text = "".join(text.split())
+    
+    # 2. 定義台灣海關報單號碼格式的正則表達式
+    # 格式一（雙斜線）：兩個英文字母 + // + 兩位英數 + / + 三位英數 + / + 五位英數，例如 DA//15/164/X1203
+    pattern_double_slash = re.compile(r"([A-Za-z]{2})//([A-Za-z0-9]{2})/([A-Za-z0-9]{3})/([A-Za-z0-9]{5})")
+    # 格式二（單斜線）：兩個英文字母 + / + 兩個英文字母 + / + 兩位英數 + / + 三位英數 + / + 五位英數，例如 AT/BC/15/112/F2521
+    pattern_single_slash = re.compile(r"([A-Za-z]{2})/([A-Za-z]{2})/([A-Za-z0-9]{2})/([A-Za-z0-9]{3})/([A-Za-z0-9]{5})")
+    
+    # 3. 優先進行「無空白特徵匹配」
+    match_double = pattern_double_slash.search(stripped_text)
+    if match_double:
+        part1 = match_double.group(1).upper()
+        # 移除單斜線並合併其餘部分
+        part2 = (match_double.group(2) + match_double.group(3) + match_double.group(4)).upper()
+        return f"{part1} {part2}"
         
-    # 備用方案：逐行掃描尋找
+    match_single = pattern_single_slash.search(stripped_text)
+    if match_single:
+        # 單斜線情境：所有部分都保留並以空格相連
+        parts = [match_single.group(i).upper() for i in range(1, 6)]
+        return " ".join(parts)
+        
+    # 4. 備用保險方案：如果「無空白特徵匹配」因非標準格式失敗，改用原關鍵字掃描定位
+    match_kw = re.search(r"報\s*單\s*號\s*碼\s*(?:[\(（]\s*3\s*[\)）])?\s*([A-Za-z0-9/\\_-]+)", text)
+    raw_no = ""
+    if match_kw:
+        raw_no = match_kw.group(1).strip()
+        
     if not raw_no:
         for line in text.split("\n"):
             if "報單號碼" in line:
                 clean_line = line.replace("報單號碼(3)", "").replace("報單號碼", "").replace("(3)", "").strip()
-                # 抓取該行中第一個合法的代碼組合
                 fallback_match = re.search(r"([A-Za-z0-9/\\_-]+)", clean_line)
                 if fallback_match:
                     raw_no = fallback_match.group(1).strip()
@@ -75,18 +97,15 @@ def extract_declaration_barcode_no(page):
     if not raw_no:
         return ""
 
-    # 開始將報單號碼格式轉換為條碼格式
+    # 將備用方案抓取到的內容轉換為條碼格式
     if "//" in raw_no:
-        # 雙斜線情境：雙斜線轉為一個空格，其餘單斜線直接刪除
         parts = raw_no.split("//")
-        part1 = parts[0].strip()
-        part2 = parts[1].replace("/", "").replace("\\", "").strip()
+        part1 = parts[0].strip().upper()
+        part2 = parts[1].replace("/", "").replace("\\", "").strip().upper()
         barcode_no = f"{part1} {part2}"
     else:
-        # 單斜線情境：所有斜線均替換為空格
         barcode_no = raw_no.replace("/", " ").replace("\\", " ")
-        # 壓縮多個連續空格為單一空格
-        barcode_no = re.sub(r"\s+", " ", barcode_no).strip()
+        barcode_no = re.sub(r"\s+", " ", barcode_no).strip().upper()
         
     return barcode_no
 
