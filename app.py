@@ -2,18 +2,20 @@ import streamlit as st
 import fitz  # PyMuPDF
 import io
 import zipfile
+import re
 
 # 設定網頁標題與外觀
 st.set_page_config(
-    page_title="出口報單金額遮蔽工具(批次版)",
+    page_title="出口報單金額遮蔽工具(條碼自動命名版)",
     page_icon="📄",
     layout="centered"
 )
 
 # 網頁主標題與介紹
-st.title("📄 出口報單 - 金額與單價自動遮蔽工具 (批次版)")
+st.title("📄 出口報單 - 金額與單價自動遮蔽工具 (條碼自動命名版)")
 st.markdown("""
-這個工具可以協助你**同時批次處理多個檔案**，一秒塗白出口報單中的「離岸價格」、「單價與金額」以及相關總額欄位，同時 **100% 完美保留原始表格排版與綠色格子**。
+這個工具可以協助你**同時批次處理多個檔案**，一秒塗白出口報單中的「離岸價格」、「單價與金額」以及相關總額欄位。
+此外，系統會**自動偵測並提取報單第一頁的「海關通關號碼(4)」(即條碼內容) 作為新檔案的名稱**，100% 完美保留原始表格排版。
 """)
 
 # 側邊欄微調設定（讓使用者不需要改程式碼就能微調遮蓋位置）
@@ -29,8 +31,8 @@ col_bottom = st.sidebar.slider("離岸價格下邊界 (比例)", 0.70, 0.98, 0.9
 
 # 2. 明細表格：單價與金額欄位微調
 st.sidebar.subheader("2. 單價與金額欄位 (每一頁)")
-col_price_left = st.sidebar.slider("單價欄位左邊界 (比例)", 0.40, 0.80, 0.63, 0.01)
-col_price_right = st.sidebar.slider("單價欄位右邊界 (比例)", 0.50, 0.90, 0.67, 0.01)
+col_price_left = st.sidebar.slider("單價欄位左邊界 (比例)", 0.40, 0.80, 0.53, 0.01)
+col_price_right = st.sidebar.slider("單價欄位右邊界 (比例)", 0.50, 0.90, 0.70, 0.01)
 col_price_top = st.sidebar.slider("單價欄位上邊界 (比例)", 0.05, 0.40, 0.15, 0.01)
 col_price_bottom = st.sidebar.slider("單價欄位下邊界 (比例)", 0.70, 0.98, 0.90, 0.01)
 
@@ -41,13 +43,96 @@ inv_bottom = st.sidebar.slider("第一頁右上發票總額下邊界", 0.15, 0.3
 fob_top = st.sidebar.slider("第一頁右下總離岸價格上邊界", 0.35, 0.55, 0.45, 0.01)
 fob_bottom = st.sidebar.slider("第一頁右下總離岸價格下邊界", 0.45, 0.65, 0.52, 0.01)
 
+
+def extract_customs_clearance_no(page):
+    """
+    從報單第一頁提取「海關通關號碼(4)」作為條碼內容。
+    如果找不到，則退而求其次尋找「報單號碼(3)」。
+    """
+    text = page.get_text("text")
+    lines = [line.strip() for line in text.split("\n") if line.strip()]
+    
+    # 優先搜尋「通關號碼」
+    idx = -1
+    for i, line in enumerate(lines):
+        if "通關號碼" in line:
+            idx = i
+            break
+            
+    if idx != -1:
+        candidate_parts = []
+        # 往後檢查最多 6 行內容以防跨行
+        for j in range(idx + 1, min(idx + 7, len(lines))):
+            line = lines[j]
+            
+            # 如果碰到中文或其他欄位標題，代表通關號碼區間已結束
+            if any(ch >= '\u4e00' and ch <= '\u9fff' for ch in line):
+                break
+                
+            # 跳過純 4 碼數字（通常是收單關別，例如 1410、4202）
+            if re.match(r"^\d{4}$", line):
+                continue
+                
+            # 長度太短的雜訊忽略
+            if len(line) < 2:
+                continue
+                
+            # 僅保留合法的英文、數字及空格字元
+            if re.match(r"^[A-Z0-9\s/\\_-]+$", line):
+                candidate_parts.append(line)
+                
+        if candidate_parts:
+            combined = " ".join(candidate_parts)
+            combined = re.sub(r"\s+", " ", combined).strip()
+            if combined:
+                return combined
+
+    # 備用方案：如果上面沒抓到，改抓「報單號碼(3)」
+    match = re.search(r"報單號碼(?:[\(（]3[\)）])?\s*([A-Za-z0-9\s/\\_-]+)", text)
+    if match:
+        result = match.group(1).strip()
+        if result:
+            return result
+            
+    for line in text.split("\n"):
+        if "報單號碼" in line:
+            clean_val = line.replace("報單號碼(3)", "").replace("報單號碼", "").replace("(3)", "").strip()
+            if clean_val:
+                return clean_val
+                
+    return ""
+
+
+def sanitize_filename(name):
+    """
+    將提取到的條碼號碼格式化為電腦支援的安全檔案名稱
+    """
+    if not name:
+        return ""
+    # 將所有斜線（如 // 或 /）以及反斜線替換為減號 -
+    safe_name = re.sub(r"[/\\]+", "-", name)
+    # 允許保留英文、數字、減號、底線與空格 (\s)
+    safe_name = re.sub(r"[^A-Za-z0-9\s_\-]", "", safe_name)
+    # 移除重複的空格與減號
+    safe_name = re.sub(r"\s+", " ", safe_name)
+    safe_name = re.sub(r"-+", "-", safe_name).strip()
+    return safe_name
+
+
 def process_pdf(pdf_bytes):
     """
-    處理 PDF 檔案，將指定座標區域塗白
+    處理 PDF 檔案，提取通關號碼（條碼）並將指定座標區域塗白
     """
-    # 從記憶體讀取 PDF 位元組，避免產生暫存檔
+    # 從記憶體讀取 PDF 位元組
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     
+    dec_no = ""
+    # 1. 嘗試在第一頁提取海關通關號碼
+    if len(doc) > 0:
+        raw_dec_no = extract_customs_clearance_no(doc[0])
+        dec_no = sanitize_filename(raw_dec_no)
+
+    # 2. 逐頁進行塗白處理
     for page_num in range(len(doc)):
         page = doc[page_num]
         rect = page.rect
@@ -101,7 +186,8 @@ def process_pdf(pdf_bytes):
     # 將修改後的 PDF 寫入記憶體 buffer
     out_pdf_bytes = doc.write()
     doc.close()
-    return out_pdf_bytes
+    return out_pdf_bytes, dec_no
+
 
 # 建立拖曳上傳區 (設定 accept_multiple_files=True 啟用多檔上傳)
 uploaded_files = st.file_uploader(
@@ -114,16 +200,28 @@ if uploaded_files:
     processed_results = []
     
     # 顯示處理中的動畫
-    with st.spinner(f"正在為您抹除 {len(uploaded_files)} 個檔案的金額與單價中..."):
+    with st.spinner(f"正在分析並抹除 {len(uploaded_files)} 個檔案中的金額與單價..."):
         for uploaded_file in uploaded_files:
             try:
                 # 讀取上傳的檔案
                 file_bytes = uploaded_file.read()
-                # 呼叫去金額函式
-                processed_pdf = process_pdf(file_bytes)
+                # 呼叫去金額與條碼號碼提取函式
+                processed_pdf, dec_no = process_pdf(file_bytes)
+                
+                # 決定匯出檔名：優先採用通關號碼(條碼)，若無，則採用原檔名
+                if dec_no:
+                    out_filename = f"{dec_no}_已去金額與單價.pdf"
+                    display_status = f"✅ 成功辨識通關號碼(條碼)：`{dec_no}`"
+                else:
+                    base_name = uploaded_file.name[:-4] if uploaded_file.name.lower().endswith('.pdf') else uploaded_file.name
+                    out_filename = f"{base_name}_已去金額與單價.pdf"
+                    display_status = "⚠️ 未偵測到通關號碼，已採用原檔名命名"
+
                 processed_results.append({
-                    "name": uploaded_file.name,
-                    "data": processed_pdf
+                    "original_name": uploaded_file.name,
+                    "out_name": out_filename,
+                    "data": processed_pdf,
+                    "status": display_status
                 })
             except Exception as e:
                 st.error(f"❌ 處理檔案 {uploaded_file.name} 時發生錯誤：{str(e)}")
@@ -139,33 +237,39 @@ if uploaded_files:
             zip_buffer = io.BytesIO()
             with zipfile.ZipFile(zip_buffer, "w") as zip_file:
                 for item in processed_results:
-                    zip_file.writestr(f"已去金額與單價_{item['name']}", item["data"])
+                    # 將 PDF 以抓取到的條碼號碼為名封裝進 ZIP
+                    zip_file.writestr(item["out_name"], item["data"])
             
             st.download_button(
                 label="📥 一鍵下載所有已處理 PDF (ZIP 壓縮檔)",
                 data=zip_buffer.getvalue(),
-                file_name="出口報單_已去金額與單價_全部打包.zip",
+                file_name="出口報單_全部打包.zip",
                 mime="application/zip",
                 use_container_width=True
             )
             st.write("---")
 
-        # 2. 列出個別檔案的下載按鈕
-        st.markdown("### 📄 個別檔案下載")
+        # 2. 列出個別檔案的下載清單
+        st.markdown("### 📄 個別檔案下載與辨識狀態")
         for item in processed_results:
-            col_file_name, col_btn = st.columns([3, 1])
+            # 建立三欄排版：原檔名 -> 狀態 -> 下載按鈕
+            col_file_name, col_status, col_btn = st.columns([2, 3, 1])
             with col_file_name:
-                st.write(f"✓ {item['name']}")
+                st.write(f"📄 {item['original_name']}")
+            with col_status:
+                st.markdown(item["status"])
             with col_btn:
                 st.download_button(
                     label="下載 PDF",
                     data=item["data"],
-                    file_name=f"已去金額與單價_{item['name']}",
+                    file_name=item["out_name"],
                     mime="application/pdf",
-                    key=item['name'] # 必須為每個按鈕提供唯一的 key
+                    key=item['original_name'] # 必須提供唯一的 key
                 )
         
         st.balloons() # 播放成功慶祝動畫
 else:
     # 未上傳時的提示畫面
-    st.info("💡 提示：你可以同時選取多個 PDF 檔案一起拉進來。處理完成後，可以直接打包下載 ZIP，也可以分開點選下載。")
+    st.info("💡 提示：你可以同時將多份報單（如 SO 1410 澳洲、SO 4202 厄瓜多爾 等）拉進來。系統會自動抓取各自的「海關通關號碼」分開命名！")
+```
+eof
